@@ -48,3 +48,9 @@ data/candidate_profile.json
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Private resume and generated profile
+**/data/*.pdf
+**/data/candidate_profile.json
+**/data/resume_extracted.txt
+**/data/*.db
