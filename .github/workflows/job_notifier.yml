@@ -1,5 +1,10 @@
 name: Job Notifier
 
+env:
+  DATABASE_PATH: data/jobs.db
+  PROFILE_PATH: data/candidate_profile.json
+  RESUME_PATH: data/resume.pdf
+
 on:
   schedule:
     - cron: "30 3 * * *"  # 9:00 AM IST daily (03:30 UTC)
