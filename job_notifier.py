@@ -94,7 +94,7 @@ ELIGIBLE_HINTS = [
 
 # Words that mean "skip this, it's not for you right now"
 EXCLUDE_HINTS = [
-    "senior", "sr.", "lead", "principal", "staff engineer", "manager", "3+ years", "2+ years"
+    "senior", "sr.", "lead", "principal", "staff engineer", "manager", "3+ years", "2+ years",
     "5+ years", "6+ years", "7+ years", "8+ years", "10+ years",
     "director", "head of", "PhD", "Master's"
 ]
