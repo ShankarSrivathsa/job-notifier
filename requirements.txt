@@ -1,1 +1,16 @@
 requests>=2.31.0
+
+# ADK
+google-adk>=1.17.0,<2.0.0
+
+# Data validation and structured outputs
+pydantic>=2.7.0
+
+# Environment configuration
+python-dotenv>=1.0.0
+
+# Job description retrieval
+beautifulsoup4>=4.12.0
+
+# for PDF resume extraction
+PyMuPDF>=1.24.0
