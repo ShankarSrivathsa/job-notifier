@@ -19,6 +19,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout private resume repository
+        uses: actions/checkout@v4
+        with:
+          repository: ShankarSrivathsa/resume
+          token: ${{ secrets.RESUME_REPO_TOKEN }}
+          path: private-resume
+
+      - name: Prepare resume
+        run: |
+          mkdir -p data
+          cp private-resume/resume.pdf data/resume.pdf
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
