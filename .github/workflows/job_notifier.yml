@@ -25,7 +25,14 @@ jobs:
           repository: ShankarSrivathsa/resume
           token: ${{ secrets.RESUME_REPO_TOKEN }}
           path: private-resume
-
+      
+      - name: Inspect private resume repository
+        run: |
+          echo "Files in private repository:"
+          ls -la private-resume
+          echo "All files:"
+          find private-resume -maxdepth 3 -type f
+          
       - name: Prepare resume
         run: |
           mkdir -p data
