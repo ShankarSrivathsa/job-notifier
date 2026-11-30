@@ -13,4 +13,4 @@ python-dotenv>=1.0.0
 beautifulsoup4>=4.12.0
 
 # for PDF resume extraction
-PyMuPDF>=1.24.0
+pypdf>=7.0.0
