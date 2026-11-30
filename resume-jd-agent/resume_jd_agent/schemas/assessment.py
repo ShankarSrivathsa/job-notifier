@@ -3,6 +3,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class EvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     requirement: str
     candidate_evidence: str | None = None
     source: Literal["resume", "candidate_profile", "job_description", "not_found"]

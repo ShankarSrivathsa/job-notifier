@@ -21,6 +21,12 @@ class Experience(BaseModel):
     description: str | None = None
     duration_months: int | None = None
 
+class LeadershipActivity(BaseModel):
+    title: str
+    organization: str | None = None
+    description: str | None = None
+    duration_months: int | None = None
+
 
 class CandidateProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -31,6 +37,7 @@ class CandidateProfile(BaseModel):
     projects: list[Project] = Field(default_factory=list)
     experience: list[Experience] = Field(default_factory=list)
     certifications: list[str] = Field(default_factory=list)
+    leadership_and_activities: list[LeadershipActivity] = Field(default_factory=list)
 
     # Maintain these manually; they may not appear in the resume.
     active_backlogs: int | None = None
@@ -40,3 +47,13 @@ class CandidateProfile(BaseModel):
 
     resume_filename: str | None = None
     resume_sha256: str | None = None
+
+class ResumeProfileExtraction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    education: list[Education] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    projects: list[Project] = Field(default_factory=list)
+    experience: list[Experience] = Field(default_factory=list)
+    certifications: list[str] = Field(default_factory=list)
+    leadership_and_activities: list[LeadershipActivity] = Field(default_factory=list)
