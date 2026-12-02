@@ -34,6 +34,8 @@ from resume_jd_agent.agents.assessment import job_assessment_pipeline
 # Configuration
 # ---------------------------------------------------------------------------
 
+MAX_JOBS_PER_RUN = int(os.getenv("MAX_JOBS_PER_RUN", "3"))
+
 SEARCH_KEYWORDS = [
     "Machine Learning Engineer Associate",
     "ML Engineer Fresher",
@@ -470,8 +472,20 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    jobs = fetch_adzuna_jobs() + fetch_arbeitnow_jobs()
-    logging.info("Fetched %d raw jobs.", len(jobs))
+    new_jobs = [job for job in role_jobs if job["id"] not in seen]
+    logging.info("%d new jobs require assessment.", len(new_jobs))
+
+    if MAX_JOBS_PER_RUN < 1:
+        raise ValueError("MAX_JOBS_PER_RUN must be at least 1")
+
+    if len(new_jobs) > MAX_JOBS_PER_RUN:
+        logging.info(
+            "Limiting assessment batch to %d of %d new jobs.",
+            MAX_JOBS_PER_RUN,
+            len(new_jobs),
+        )
+
+    new_jobs = new_jobs[:MAX_JOBS_PER_RUN]
 
     deduped = {}
     for job in jobs:
