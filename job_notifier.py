@@ -1,69 +1,37 @@
-"""
-Job Application Notifier
-Searches for ML/AI roles across free job APIs, filters for entry-level
-eligibility, skips jobs already seen, and emails new matches.
+"""Job notifier integrated with the existing Google ADK resume-JD pipeline."""
 
-Runs standalone or via GitHub Actions (see .github/workflows/job_notifier.yml).
-"""
-
+import asyncio
+import html
 import json
+import logging
 import os
 import re
 import smtplib
 import ssl
-from email.mime.text import MIMEText
+import sys
 from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
+from urllib.parse import urlparse
 
+from dotenv import load_dotenv
 import requests
 
-# Whole-word matches only — plain "in" checks let "ai" match inside "retail",
-# "ml" match inside random text, etc. This avoids that.
-ROLE_WORD_PATTERN = re.compile(r"\b(machine learning|\bai\b|\bml\b)\b", re.IGNORECASE)
+load_dotenv()
 
+# The ADK project is nested inside the notifier repository.
+ROOT = Path(__file__).resolve().parent
+ADK_DIR = ROOT / "resume-jd-agent"
+if str(ADK_DIR) not in sys.path:
+    sys.path.insert(0, str(ADK_DIR))
 
-def contains_role_keyword(text):
-    return bool(ROLE_WORD_PATTERN.search(text))
-
-def detect_job_type(job):
-    text = f"{job['title']} {job.get('description', '')}".lower()
-    if re.search(r"\bintern(ship)?\b", text):
-        return "Internship"
-    if re.search(r"\bpart[- ]time\b", text):
-        return "Part-time"
-    return "Full-time"
-
-
-def detect_work_mode(job):
-    text = f"{job['title']} {job.get('description', '')} {job.get('location', '')}".lower()
-    if job.get("is_remote"):
-        return "Remote"
-    if re.search(r"\bhybrid\b", text):
-        return "Hybrid"
-    if re.search(r"\bremote\b", text):
-        return "Remote"
-    return "On-site"
-
-def is_internship_like(job):
-    text = f"{job['title']} {job.get('description', '')}".lower()
-    return (
-        detect_job_type(job) == "Internship"
-        or "trainee" in text
-        or "graduate" in text
-        or "new grad" in text
-    )
-    
-def clean_snippet(description, max_len=220):
-    """Strip HTML tags and trim to a short preview."""
-    text = re.sub(r"<[^>]+>", " ", description or "")
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[:max_len].rsplit(" ", 1)[0] + "..."
-    return text
-
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from resume_jd_agent.agents.assessment import job_assessment_pipeline
 
 # ---------------------------------------------------------------------------
-# Config — edit these to tune your search
+# Configuration
 # ---------------------------------------------------------------------------
 
 SEARCH_KEYWORDS = [
@@ -82,71 +50,109 @@ SEARCH_KEYWORDS = [
     "AI Research Associate",
     "Data Science Intern",
     "Associate Data Scientist",
-    "Junior Data Scientist"
+    "Junior Data Scientist",
 ]
-
-# Words that suggest a role is actually entry-level / open to you
-ELIGIBLE_HINTS = [
-    "intern", "internship", "fresher", "entry level", "entry-level",
-    "graduate", "junior", "trainee", "0-1 year", "0-2 years", "campus",
-    "associate", "new grad", "graduate-engineer-trainee"
-]
-
-# Words that mean "skip this, it's not for you right now"
-EXCLUDE_HINTS = [
-    "senior", "sr.", "lead", "principal", "staff engineer", "manager", "3+ years", "2+ years",
-    "5+ years", "6+ years", "7+ years", "8+ years", "10+ years",
-    "director", "head of", "PhD", "Master's"
-]
-
-# Catches "2-4 years", "3+ years", "minimum 2 years experience", etc.
-EXPERIENCE_PATTERN = re.compile(
-    r"(\d+)\s*(?:\+|\s*-\s*\d+)?\s*(?:years?|yrs?)\s*(?:of\s*)?(?:experience|exp)\b",
-    re.IGNORECASE,
-)
-
-MAX_YEARS_EXPERIENCE = 1 # bump to 2 if you want to include 2-year-min roles too
-
-OWNERSHIP_HINTS = [
-    "design and build", "own the", "production-grade", "architect",
-    "define the roadmap", "drive the strategy", "mentor",
-]
-
-# Whitelist of India signals. A job only passes if location+description
-# mentions one of these — no exclude list needed, absence = rejected.
+ROLE_PATTERN = re.compile(r"\b(machine learning|ai|ml)\b", re.IGNORECASE)
 INDIA_SIGNALS = [
     "india", "bengaluru", "bangalore", "hyderabad", "pune", "mumbai",
     "delhi", "gurugram", "gurgaon", "noida", "chennai", "kolkata",
-    "ahmedabad", "remote - india", "remote (india)", "remote, india"
+    "ahmedabad", "remote - india", "remote (india)", "remote, india",
 ]
+ADZUNA_COUNTRY = "in"
+SEEN_JOBS_FILE = ROOT / "seen_jobs.json"
+PROFILE_PATH = Path(os.getenv("PROFILE_PATH", "data/candidate_profile.json"))
+APP_NAME = "job_notifier_assessment"
+USER_ID = "job_notifier"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def contains_role_keyword(text: str) -> bool:
+    return bool(ROLE_PATTERN.search(text or ""))
+
 
 def is_india_job(location: str, description: str = "") -> bool:
     text = f"{location} {description}".lower()
     return any(signal in text for signal in INDIA_SIGNALS)
 
-def has_ownership_language(text):
-    return any(hint in text for hint in OWNERSHIP_HINTS)
+
+def detect_job_type(job: dict) -> str:
+    text = f"{job.get('title', '')} {job.get('description', '')}".lower()
+    if re.search(r"\bintern(ship)?\b", text):
+        return "Internship"
+    if re.search(r"\bpart[- ]time\b", text):
+        return "Part-time"
+    return "Full-time"
 
 
-def exceeds_experience_cap(text):
-    for match in EXPERIENCE_PATTERN.finditer(text):
-        if int(match.group(1)) > MAX_YEARS_EXPERIENCE:
-            return True
-    return False
+def detect_work_mode(job: dict) -> str:
+    text = f"{job.get('title', '')} {job.get('description', '')} {job.get('location', '')}".lower()
+    if job.get("is_remote") or re.search(r"\bremote\b", text):
+        return "Remote"
+    if re.search(r"\bhybrid\b", text):
+        return "Hybrid"
+    return "On-site"
 
-ADZUNA_COUNTRY = "in"  # India
-SEEN_JOBS_FILE = Path(__file__).parent / "seen_jobs.json"
+
+def clean_text(value: str, max_len: int | None = None) -> str:
+    text = html.unescape(re.sub(r"<[^>]+>", " ", value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    if max_len and len(text) > max_len:
+        text = text[:max_len].rsplit(" ", 1)[0] + "..."
+    return text
+
+
+def as_dict(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def unique_items(values) -> list[str]:
+    output = []
+    for value in values or []:
+        value = str(value).strip() if value is not None else ""
+        if value and value not in output:
+            output.append(value)
+    return output
+
+
+def html_list(label: str, values) -> str:
+    values = unique_items(values)
+    if not values:
+        return ""
+    return (
+        f"<p><b>{html.escape(label)}:</b></p><ul>"
+        + "".join(f"<li>{html.escape(v)}</li>" for v in values)
+        + "</ul>"
+    )
+
+
+def job_link(url: str) -> str:
+    parsed = urlparse(url or "")
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return f'<a href="{html.escape(url, quote=True)}">View job posting</a>'
+    return "Link unavailable"
+
 
 # ---------------------------------------------------------------------------
 # Job sources
 # ---------------------------------------------------------------------------
 
-def fetch_adzuna_jobs():
-    """Adzuna free API — needs ADZUNA_APP_ID and ADZUNA_APP_KEY env vars."""
-    app_id = os.environ.get("ADZUNA_APP_ID")
-    app_key = os.environ.get("ADZUNA_APP_KEY")
+def fetch_adzuna_jobs() -> list[dict]:
+    app_id, app_key = os.getenv("ADZUNA_APP_ID"), os.getenv("ADZUNA_APP_KEY")
     if not app_id or not app_key:
-        print("Adzuna credentials not set, skipping Adzuna search.")
+        logging.warning("Adzuna credentials not set; skipping Adzuna.")
         return []
 
     jobs = []
@@ -160,177 +166,351 @@ def fetch_adzuna_jobs():
             "content-type": "application/json",
         }
         try:
-            resp = requests.get(url, params=params, timeout=20)
-            resp.raise_for_status()
-            for r in resp.json().get("results", []):
+            response = requests.get(url, params=params, timeout=20)
+            response.raise_for_status()
+            for item in response.json().get("results", []):
                 jobs.append({
-                    "id": f"adzuna_{r['id']}",
-                    "title": r.get("title", "").strip(),
-                    "company": r.get("company", {}).get("display_name", "Unknown"),
-                    "location": r.get("location", {}).get("display_name", ""),
+                    "id": f"adzuna_{item['id']}",
+                    "title": item.get("title", "").strip(),
+                    "company": item.get("company", {}).get("display_name", "Unknown"),
+                    "location": item.get("location", {}).get("display_name", ""),
                     "is_remote": False,
-                    "url": r.get("redirect_url", ""),
-                    "description": r.get("description", ""),
+                    "url": item.get("redirect_url", ""),
+                    "description": item.get("description", ""),
                     "source": "Adzuna",
                 })
-        except requests.RequestException as e:
-            print(f"Adzuna search failed for '{keyword}': {e}")
+        except requests.RequestException as exc:
+            logging.warning("Adzuna search failed for %r: %s", keyword, exc)
     return jobs
 
 
-def fetch_arbeitnow_jobs():
-    """Arbeitnow public API — no key required. Mostly remote tech roles."""
+def fetch_arbeitnow_jobs() -> list[dict]:
     jobs = []
     try:
-        resp = requests.get("https://www.arbeitnow.com/api/job-board-api", timeout=20)
-        resp.raise_for_status()
-        for r in resp.json().get("data", []):
-            title = r.get("title", "")
-            tags = " ".join(r.get("tags", []) + r.get("job_types", []))
-            text_blob = f"{title} {tags}"
-            if not contains_role_keyword(text_blob):
+        response = requests.get("https://www.arbeitnow.com/api/job-board-api", timeout=20)
+        response.raise_for_status()
+        for item in response.json().get("data", []):
+            title = item.get("title", "")
+            tags = " ".join(item.get("tags", []) + item.get("job_types", []))
+            if not contains_role_keyword(f"{title} {tags}"):
                 continue
             jobs.append({
-                "id": f"arbeitnow_{r.get('slug')}",
+                "id": f"arbeitnow_{item.get('slug')}",
                 "title": title,
-                "company": r.get("company_name", "Unknown"),
-                "location": r.get("location", "") or "Not specified",
-                "is_remote": bool(r.get("remote")),
-                "url": r.get("url", ""),
-                "description": r.get("description", ""),
+                "company": item.get("company_name", "Unknown"),
+                "location": item.get("location", "") or "Not specified",
+                "is_remote": bool(item.get("remote")),
+                "url": item.get("url", ""),
+                "description": item.get("description", ""),
                 "source": "Arbeitnow",
             })
-    except requests.RequestException as e:
-        print(f"Arbeitnow search failed: {e}")
+    except requests.RequestException as exc:
+        logging.warning("Arbeitnow search failed: %s", exc)
     return jobs
 
 
 # ---------------------------------------------------------------------------
-# Filtering
+# ADK integration
 # ---------------------------------------------------------------------------
 
-def is_eligible(job):
-    text = f"{job['title']} {job['description']}"
-    lower = text.lower()
+def create_assessment_runner() -> Runner:
+    if not os.getenv("GROQ_API_KEY"):
+        raise EnvironmentError("GROQ_API_KEY is required for the ADK/LiteLLM assessment.")
+    profile_path = PROFILE_PATH if PROFILE_PATH.is_absolute() else ROOT / PROFILE_PATH
+    if not profile_path.exists():
+        raise FileNotFoundError(
+            f"Candidate profile not found: {profile_path}. "
+            "Make candidate_profile.json available to the workflow before running."
+        )
+    os.environ["PROFILE_PATH"] = str(profile_path)
+    return Runner(
+        agent=job_assessment_pipeline,
+        app_name=APP_NAME,
+        session_service=InMemorySessionService(),
+    )
 
-    # Role relevance is now mandatory, not optional — fixes marketing/BA
-    # interns slipping through just because they say "intern".
-    if not contains_role_keyword(text):
-        return False
-    if any(bad in lower for bad in EXCLUDE_HINTS):
-        return False
-    if exceeds_experience_cap(text):
-        return False
-    if has_ownership_language(lower):
-        return False
-    if any(hint in lower for hint in ELIGIBLE_HINTS):
-        return True
-    return False
 
-def load_seen_ids():
+async def assess_job(runner: Runner, job: dict) -> dict:
+    """Run the existing pipeline and extract its structured session state."""
+    session_service = runner.session_service
+    session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
+
+    # The API already provides JD text. Pass it as pasted text so the agent
+    # does not need to scrape the job board URL again.
+    prompt = (
+        "Assess this job using the configured candidate profile. The complete "
+        "job description is pasted below. Call get_job_description with an "
+        "empty URL and this text as fallback_description. Do not ask the user "
+        "questions. Complete JD analysis and eligibility assessment; run resume "
+        "matching when eligibility is eligible or uncertain.\n\n"
+        f"JOB TITLE: {job.get('title', '')}\n"
+        f"COMPANY: {job.get('company', '')}\n"
+        f"JOB URL: {job.get('url', '')}\n"
+        f"LOCATION: {job.get('location', '')}\n"
+        f"JOB DESCRIPTION:\n{clean_text(job.get('description', ''))}"
+    )
+    message = types.Content(role="user", parts=[types.Part(text=prompt)])
+
+    eligibility_from_event = {}
+    matching_from_event = {}
+    async for event in runner.run_async(
+        user_id=USER_ID,
+        session_id=session.id,
+        new_message=message,
+    ):
+        # The pipeline currently stores eligibility under a temp: key. ADK
+        # intentionally does not persist temp: state after an invocation, so
+        # capture the structured agent responses from their emitted events.
+        if event.author in {"eligibility_agent", "matching_agent"}:
+            content = getattr(event, "content", None)
+            parts = getattr(content, "parts", None) or []
+            event_text = "\n".join(
+                part.text for part in parts if getattr(part, "text", None)
+            )
+            parsed = as_dict(event_text)
+            if event.author == "eligibility_agent" and parsed:
+                eligibility_from_event = parsed
+            elif event.author == "matching_agent" and parsed:
+                matching_from_event = parsed
+
+    completed = await session_service.get_session(
+        app_name=APP_NAME,
+        user_id=USER_ID,
+        session_id=session.id,
+    )
+    state = completed.state
+    eligibility = eligibility_from_event or as_dict(
+        state.get("temp:eligibility_assessment")
+    )
+    matching = matching_from_event or as_dict(state.get("match_assessment"))
+
+    status = eligibility.get("status")
+    if status not in {"eligible", "uncertain", "ineligible"}:
+        raise ValueError(f"ADK returned invalid eligibility status: {status!r}")
+    if status in {"eligible", "uncertain"} and not matching:
+        raise ValueError(f"ADK produced no matching assessment for {job.get('title')}")
+
+    return {"eligibility": eligibility, "matching": matching}
+
+
+# ---------------------------------------------------------------------------
+# Seen jobs
+# ---------------------------------------------------------------------------
+
+def load_seen_ids() -> set[str]:
     if SEEN_JOBS_FILE.exists():
-        return set(json.loads(SEEN_JOBS_FILE.read_text()))
+        return set(json.loads(SEEN_JOBS_FILE.read_text(encoding="utf-8")))
     return set()
 
 
-def save_seen_ids(ids):
-    SEEN_JOBS_FILE.write_text(json.dumps(sorted(ids), indent=2))
+def save_seen_ids(ids: set[str]) -> None:
+    SEEN_JOBS_FILE.write_text(json.dumps(sorted(ids), indent=2), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-# Email
+# Email format
 # ---------------------------------------------------------------------------
 
-def send_email(new_jobs):
-    sender = os.environ.get("GMAIL_ADDRESS")
-    app_password = os.environ.get("GMAIL_APP_PASSWORD")
-    recipient = os.environ.get("NOTIFY_EMAIL", sender)
+def render_job_details(job: dict) -> str:
+    title = html.escape(job.get("title") or "Untitled role")
+    company = html.escape(job.get("company") or "Unknown company")
+    location = html.escape(job.get("location") or "Not specified")
+    source = html.escape(job.get("source") or "Unknown")
+    description = html.escape(clean_text(job.get("description", ""), 650))
+    return (
+        f"<h3>{title} — {company}</h3>"
+        f"<p><b>Location:</b> {location}<br>"
+        f"<b>Job type:</b> {html.escape(detect_job_type(job))}<br>"
+        f"<b>Work mode:</b> {html.escape(detect_work_mode(job))}<br>"
+        f"<b>Source:</b> {source}</p>"
+        f"<p><b>Description:</b> {description}</p>"
+        f"<p><b>Link:</b> {job_link(job.get('url', ''))}</p>"
+    )
 
-    if not sender or not app_password:
-        print("Gmail credentials not set, skipping email. Matches found:")
-        for j in new_jobs:
-            print(f" - {j['title']} @ {j['company']} ({j['url']})")
-        return
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"{len(new_jobs)} new Job role(s) matched"
-    msg["From"] = sender
-    msg["To"] = recipient
+def render_eligible(item: dict, number: int) -> str:
+    job, result = item["job"], item["assessment"]
+    eligibility, match = result["eligibility"], result["matching"]
+    score = match.get("match_score")
+    score_text = f"{score}/100" if score is not None else "Not provided"
+    return (
+        f"<section><p><b>Job #{number}</b></p>{render_job_details(job)}"
+        f"<p><b>Eligibility:</b> Eligible<br><b>Resume-JD match score:</b> {html.escape(score_text)}</p>"
+        f"{html_list('Matched skills', match.get('matched_skills'))}"
+        f"{html_list('Transferable skills', match.get('transferable_skills'))}"
+        f"{html_list('Missing required skills', match.get('missing_required_skills'))}"
+        f"{html_list('Missing preferred skills', match.get('missing_preferred_skills'))}"
+        f"{html_list('Relevant projects', match.get('relevant_projects'))}"
+        f"{html_list('Strengths', match.get('strengths'))}"
+        f"<p><b>Experience alignment:</b> {html.escape(str(match.get('experience_alignment') or 'Not specified'))}</p>"
+        f"<p><b>Assessment:</b> {html.escape(str(match.get('score_explanation') or eligibility.get('reasoning', '')))}</p>"
+        "</section><hr>"
+    )
 
-    def render_job(j):
-        snippet = clean_snippet(j.get("description", ""))
-        job_type = detect_job_type(j)
-        work_mode = detect_work_mode(j)
-        return (
-            f"<p><b>{j['title']}</b> — {j['company']}<br>"
-            f"{j['location']} · <b>{job_type}</b> · <b>{work_mode}</b> · via {j['source']}<br>"
-            f"<span style='color:#555'>{snippet}</span><br>"
-            f"<a href='{j['url']}'>{j['url']}</a></p>"
+
+def render_uncertain(item: dict, number: int) -> str:
+    job, result = item["job"], item["assessment"]
+    eligibility, match = result["eligibility"], result["matching"]
+    score = match.get("match_score")
+    score_text = f"{score}/100" if score is not None else "Not provided"
+    unknowns = eligibility.get("unknown_conditions") or []
+    evidence = []
+    for row in eligibility.get("evidence", []) or []:
+        if isinstance(row, dict):
+            evidence.append(
+                f"{row.get('requirement', 'Requirement')}: "
+                f"{row.get('candidate_evidence') or 'No candidate evidence found'} "
+                f"({row.get('assessment', 'uncertain')})"
+            )
+    improvements = unique_items(
+        (match.get("missing_required_skills") or [])
+        + (match.get("missing_preferred_skills") or [])
+        + (match.get("weaknesses") or [])
+    )
+    body = (
+        f"<section><p><b>Job #{number}</b></p>{render_job_details(job)}"
+        f"<p><b>Eligibility:</b> Uncertain<br><b>Resume-JD match score:</b> {html.escape(score_text)}</p>"
+        f"<p><b>Details:</b> {html.escape(str(eligibility.get('reasoning') or 'Some eligibility conditions could not be confirmed.'))}</p>"
+        f"{html_list('Conditions to verify', unknowns)}"
+        f"{html_list('Eligibility evidence', evidence)}"
+    )
+    if improvements:
+        body += html_list("Things to improve", improvements)
+    else:
+        body += (
+            "<p><b>Things to improve:</b> No specific skill gaps were identified. "
+            "Resolve the eligibility uncertainties before applying.</p>"
         )
+    body += (
+        f"{html_list('Matched skills', match.get('matched_skills'))}"
+        f"{html_list('Transferable skills', match.get('transferable_skills'))}"
+        "</section><hr>"
+    )
+    return body
 
-    internships = [j for j in new_jobs if is_internship_like(j)]
-    others = [j for j in new_jobs if not is_internship_like(j)]
 
-    sections = []
+def send_email(eligible_jobs: list[dict], uncertain_jobs: list[dict]) -> bool:
+    sender = os.getenv("GMAIL_ADDRESS")
+    app_password = os.getenv("GMAIL_APP_PASSWORD")
+    recipient = os.getenv("NOTIFY_EMAIL", sender)
+    if not sender or not app_password or not recipient:
+        logging.error("Email not sent: configure GMAIL_ADDRESS, GMAIL_APP_PASSWORD and NOTIFY_EMAIL.")
+        return False
 
-    if internships:
-        sections.append(
-            "<h2 style='color:#0a7d3c;border-bottom:2px solid #0a7d3c;padding-bottom:4px;'>"
-            f"🎓 Internships ({len(internships)})</h2>"
-            + "<hr>".join(render_job(j) for j in internships)
-        )
+    message = MIMEMultipart("alternative")
+    message["Subject"] = (
+        f"Job Assessment Digest — {len(eligible_jobs)} eligible, "
+        f"{len(uncertain_jobs)} uncertain"
+    )
+    message["From"] = sender
+    message["To"] = recipient
 
-    if others:
-        sections.append(
-            "<h2 style='color:#333;border-bottom:2px solid #333;padding-bottom:4px;margin-top:30px;'>"
-            f"💼 Full-time Roles ({len(others)})</h2>"
-            + "<hr>".join(render_job(j) for j in others)
-        )
+    parts = ["<html><body><h2>Eligible Jobs</h2>"]
+    if eligible_jobs:
+        parts.extend(render_eligible(item, i) for i, item in enumerate(eligible_jobs, 1))
+    else:
+        parts.append("<p>No eligible jobs found in this run.</p>")
 
-    html = f"<html><body>{''.join(sections)}</body></html>"
-    msg.attach(MIMEText(html, "html"))
+    parts.append("<h2>Uncertain</h2>")
+    if uncertain_jobs:
+        parts.extend(render_uncertain(item, i) for i, item in enumerate(uncertain_jobs, 1))
+    else:
+        parts.append("<p>No uncertain jobs found in this run.</p>")
+
+    parts.append(
+        "<p style='color:#666;font-size:12px'>AI-generated decision support only. "
+        "Verify uncertain eligibility requirements with the employer.</p></body></html>"
+    )
+    message.attach(MIMEText("".join(parts), "html", "utf-8"))
 
     context = ssl.create_default_context()
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.starttls(context=context)
         server.login(sender, app_password)
-        server.sendmail(sender, recipient, msg.as_string())
-    print(f"Emailed {len(new_jobs)} new matches to {recipient}")
+        server.sendmail(sender, recipient, message.as_string())
+    logging.info(
+        "Sent %d eligible and %d uncertain jobs to %s.",
+        len(eligible_jobs), len(uncertain_jobs), recipient,
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Main workflow
 # ---------------------------------------------------------------------------
 
-def main():
-    all_jobs = fetch_adzuna_jobs() + fetch_arbeitnow_jobs()
-    print(f"Fetched {len(all_jobs)} raw results.")
+async def assess_new_jobs(new_jobs: list[dict]):
+    runner = create_assessment_runner()
+    eligible, uncertain, processed_ids = [], [], set()
 
-    # Dedupe within this run — Adzuna gets queried once per keyword in
-    # SEARCH_KEYWORDS, and overlapping keywords can return the same job
-    # multiple times with the same id. Keep first occurrence only.
+    for index, job in enumerate(new_jobs, 1):
+        logging.info("Assessing %d/%d: %s — %s", index, len(new_jobs), job.get("title"), job.get("company"))
+        try:
+            result = await assess_job(runner, job)
+        except Exception:
+            logging.exception("Assessment failed for %s; it will be retried next run.", job.get("id"))
+            continue
+
+        processed_ids.add(job["id"])
+        item = {"job": job, "assessment": result}
+        status = result["eligibility"]["status"]
+        if status == "eligible":
+            eligible.append(item)
+        elif status == "uncertain":
+            uncertain.append(item)
+        else:
+            logging.info("Excluded ineligible job: %s — %s", job.get("title"), job.get("company"))
+
+    return eligible, uncertain, processed_ids
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    jobs = fetch_adzuna_jobs() + fetch_arbeitnow_jobs()
+    logging.info("Fetched %d raw jobs.", len(jobs))
+
     deduped = {}
-    for j in all_jobs:
-        deduped.setdefault(j["id"], j)
-    all_jobs = list(deduped.values())
-    print(f"{len(all_jobs)} unique after in-run dedup.")
+    for job in jobs:
+        deduped.setdefault(job["id"], job)
+    jobs = list(deduped.values())
+    logging.info("%d unique jobs after deduplication.", len(jobs))
 
-    india_jobs = [j for j in all_jobs if is_india_job(j["location"], j.get("description", ""))]
-    print(f"{len(india_jobs)} are India-based.")
-
-    eligible = [j for j in india_jobs if is_eligible(j)]
-    print(f"{len(eligible)} passed eligibility filter.")
+    india_jobs = [
+        job for job in jobs
+        if is_india_job(job.get("location", ""), job.get("description", ""))
+    ]
+    role_jobs = [
+        job for job in india_jobs
+        if contains_role_keyword(f"{job.get('title', '')} {job.get('description', '')}")
+    ]
+    logging.info("%d India-based AI/ML jobs remain after pre-filtering.", len(role_jobs))
 
     seen = load_seen_ids()
-    new_jobs = [j for j in eligible if j["id"] not in seen]
-    print(f"{len(new_jobs)} are new (not seen before).")
+    new_jobs = [job for job in role_jobs if job["id"] not in seen]
+    logging.info("%d new jobs require assessment.", len(new_jobs))
+    if not new_jobs:
+        logging.info("No new jobs to assess.")
+        return
 
-    if new_jobs:
-        send_email(new_jobs)
-        seen.update(j["id"] for j in new_jobs)
+    eligible, uncertain, processed_ids = asyncio.run(assess_new_jobs(new_jobs))
+
+    # Failed assessments are deliberately not marked as seen, so a later run retries them.
+    # Successfully assessed ineligible jobs are marked seen to avoid repeated LLM calls.
+    if not eligible and not uncertain:
+        if processed_ids:
+            seen.update(processed_ids)
+            save_seen_ids(seen)
+        logging.info("No eligible or uncertain jobs to email.")
+        return
+
+    # Mark successfully assessed jobs as seen only after email delivery succeeds.
+    if send_email(eligible, uncertain):
+        seen.update(processed_ids)
         save_seen_ids(seen)
-    else:
-        print("No new matches this run.")
 
 
 if __name__ == "__main__":
