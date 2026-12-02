@@ -34,7 +34,7 @@ from resume_jd_agent.agents.assessment import job_assessment_pipeline
 # Configuration
 # ---------------------------------------------------------------------------
 
-MAX_JOBS_PER_RUN = int(os.getenv("MAX_JOBS_PER_RUN", "3"))
+MAX_JOBS_PER_RUN = 1
 
 SEARCH_KEYWORDS = [
     "Machine Learning Engineer Associate",
