@@ -2,7 +2,7 @@ import os
 import json
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-
+from google.adk.models import LiteLlm
 from google.adk.agents import BaseAgent, LlmAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
@@ -30,9 +30,21 @@ def get_job_description(
     tool_context: ToolContext,
     fallback_description: str = "",
 ) -> dict:
-    """Retrieve and store the job description for this assessment."""
+    """Retrieve or accept and store the job description."""
+
     try:
-        jd = retrieve_jd(url, fallback_description or None)
+        if fallback_description.strip():
+            jd = fallback_description.strip()
+
+        elif url.strip():
+            jd = retrieve_jd(url)
+
+        else:
+            return {
+                "status": "missing_input",
+                "message": "Provide a job URL or paste the job description."
+            }
+
         tool_context.state["temp:job_description"] = jd
 
         return {
@@ -41,28 +53,41 @@ def get_job_description(
         }
 
     except ValueError as exc:
+        tool_context.state["temp:job_description"] = None
+
         return {
             "status": "retrieval_failed",
             "message": str(exc),
-            "instruction": (
-                "Ask the user to paste the complete job description. "
-                "Do not continue the assessment until it is provided."
-            ),
+            "instruction": "Ask the user to paste the complete job description."
         }
 
 
-MODEL = os.getenv("ADK_MODEL", "gemini-3.5-flash")
+MODEL = os.getenv("ADK_MODEL", "groq/openai/gpt-oss-120b")
 
 intake_agent = LlmAgent(
     name="intake_agent",
     model=MODEL,
     description="Loads the candidate profile and retrieves the job description.",
     instruction=(
-        "Prepare assessment inputs. Call get_candidate_profile to load the local "
-        "candidate profile. Ask for a job URL if missing. Call get_job_description "
-        "with the URL. If the user pasted a complete JD, pass it as "
-        "fallback_description. Do not assess eligibility or matching. Never invent "
-        "candidate facts or JD content. Confirm when intake is complete."
+        "Prepare the assessment inputs."
+
+        "Load the candidate profile using get_candidate_profile."
+
+        "2. Accept either:"
+        "- A job posting URL, or"
+        "- A complete job description pasted directly by the user."
+
+        "3. If the user provides a URL:"
+        "- Call get_job_description with the URL."
+        "- If retrieval fails, ask the user to paste the full JD."
+
+        "4. If the user directly pastes a JD:"
+        "- Do not ask for a URL."
+        "- Pass the pasted text as fallback_description to get_job_description."
+        "- Pass an empty string for url."
+
+        "5. Do not perform eligibility or matching assessments."
+        "6. Confirm when both assessment inputs are loaded."
     ),
     tools=[get_candidate_profile, get_job_description],
     output_key="intake_confirmation",
@@ -118,13 +143,28 @@ matching_agent = LlmAgent(
     output_key="match_assessment",
 )
 
+
 class ConditionalAssessmentAgent(BaseAgent):
     async def _run_async_impl(
         self, ctx: InvocationContext
     ) -> AsyncGenerator[Event, None]:
 
-        # Run intake, JD analysis, and eligibility assessment.
-        for sub_agent in self.sub_agents[:3]:
+        # Run intake first.
+        intake_agent = self.sub_agents[0]
+
+        async with aclosing(intake_agent.run_async(ctx)) as agen:
+            async for event in agen:
+                yield event
+
+                if ctx.should_pause_invocation(event):
+                    return
+
+        # Stop if JD retrieval failed.
+        if not ctx.session.state.get("temp:job_description"):
+            return
+
+        # Continue with JD analysis and eligibility assessment.
+        for sub_agent in self.sub_agents[1:3]:
             async with aclosing(sub_agent.run_async(ctx)) as agen:
                 async for event in agen:
                     yield event
@@ -159,6 +199,7 @@ class ConditionalAssessmentAgent(BaseAgent):
 
                 if ctx.should_pause_invocation(event):
                     return
+
 
 job_assessment_pipeline = ConditionalAssessmentAgent(
     name="job_assessment_pipeline",

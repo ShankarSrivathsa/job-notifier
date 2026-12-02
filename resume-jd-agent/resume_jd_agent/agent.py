@@ -4,7 +4,7 @@ from resume_jd_agent.agents.assessment import job_assessment_pipeline
 
 root_agent = Agent(
     name="resume_jd_agent",
-    model=os.getenv("ADK_MODEL", "gemini-3.5-flash"),
+    model=os.getenv("ADK_MODEL", "groq/openai/gpt-oss-120b"),
     description="Resume-aware job eligibility and matching assessment workflow.",
     instruction=(
         "You are the entry point for a resume-to-job assessment system. "

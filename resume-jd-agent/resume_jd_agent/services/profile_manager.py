@@ -33,9 +33,9 @@ def extract_resume_text(pdf_path: str | Path) -> str:
 
 
 def generate_candidate_profile(resume_text: str) -> ResumeProfileExtraction:
-    api_key = os.getenv("GOOGLE_API_KEY")
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise EnvironmentError("GOOGLE_API_KEY is not configured.")
+        raise EnvironmentError("GROQ_API_KEY is not configured.")
 
     client = genai.Client(api_key=api_key)
 
@@ -62,7 +62,7 @@ RESUME:
 """
 
     response = client.models.generate_content(
-        model=os.getenv("ADK_MODEL", "gemini-3.5-flash"),
+        model=os.getenv("ADK_MODEL", "groq/openai/gpt-oss-120b"),
         contents=prompt,
         config={
             "response_mime_type": "application/json",
