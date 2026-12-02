@@ -466,26 +466,18 @@ async def assess_new_jobs(new_jobs: list[dict]):
     return eligible, uncertain, processed_ids
 
 
+
 def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    new_jobs = [job for job in role_jobs if job["id"] not in seen]
-    logging.info("%d new jobs require assessment.", len(new_jobs))
-
     if MAX_JOBS_PER_RUN < 1:
         raise ValueError("MAX_JOBS_PER_RUN must be at least 1")
 
-    if len(new_jobs) > MAX_JOBS_PER_RUN:
-        logging.info(
-            "Limiting assessment batch to %d of %d new jobs.",
-            MAX_JOBS_PER_RUN,
-            len(new_jobs),
-        )
-
-    new_jobs = new_jobs[:MAX_JOBS_PER_RUN]
+    jobs = fetch_adzuna_jobs() + fetch_arbeitnow_jobs()
+    logging.info("Fetched %d raw jobs.", len(jobs))
 
     deduped = {}
     for job in jobs:
@@ -497,31 +489,51 @@ def main() -> None:
         job for job in jobs
         if is_india_job(job.get("location", ""), job.get("description", ""))
     ]
+
     role_jobs = [
         job for job in india_jobs
-        if contains_role_keyword(f"{job.get('title', '')} {job.get('description', '')}")
+        if contains_role_keyword(
+            f"{job.get('title', '')} {job.get('description', '')}"
+        )
     ]
-    logging.info("%d India-based AI/ML jobs remain after pre-filtering.", len(role_jobs))
+    logging.info(
+        "%d India-based AI/ML jobs remain after pre-filtering.",
+        len(role_jobs),
+    )
 
     seen = load_seen_ids()
     new_jobs = [job for job in role_jobs if job["id"] not in seen]
+
     logging.info("%d new jobs require assessment.", len(new_jobs))
+
     if not new_jobs:
         logging.info("No new jobs to assess.")
         return
 
-    eligible, uncertain, processed_ids = asyncio.run(assess_new_jobs(new_jobs))
+    if len(new_jobs) > MAX_JOBS_PER_RUN:
+        logging.info(
+            "Limiting assessment batch to %d of %d new jobs.",
+            MAX_JOBS_PER_RUN,
+            len(new_jobs),
+        )
 
-    # Failed assessments are deliberately not marked as seen, so a later run retries them.
-    # Successfully assessed ineligible jobs are marked seen to avoid repeated LLM calls.
+    new_jobs = new_jobs[:MAX_JOBS_PER_RUN]
+
+    eligible, uncertain, processed_ids = asyncio.run(
+        assess_new_jobs(new_jobs)
+    )
+
+    # Failed assessments remain unprocessed for the next run.
+    # Successfully assessed ineligible jobs are marked as seen.
     if not eligible and not uncertain:
         if processed_ids:
             seen.update(processed_ids)
             save_seen_ids(seen)
+
         logging.info("No eligible or uncertain jobs to email.")
         return
 
-    # Mark successfully assessed jobs as seen only after email delivery succeeds.
+    # Mark successfully assessed jobs as seen only after email delivery.
     if send_email(eligible, uncertain):
         seen.update(processed_ids)
         save_seen_ids(seen)
