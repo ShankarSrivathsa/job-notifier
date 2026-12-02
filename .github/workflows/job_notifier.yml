@@ -17,6 +17,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+      
+      - name: Checkout private resume repository
+        uses: actions/checkout@v7
+        with:
+          repository: ShankarSrivathsa/resume
+          token: ${{ secrets.RESUME_REPO_TOKEN }}
+          path: private-resume
+
+      - name: Prepare private candidate data
+        run: |
+          mkdir -p data
+          cp private-resume/resume.pdf data/resume.pdf
+          cp private-resume/candidate_profile.json data/candidate_profile.json
 
       - name: Install dependencies
         run: pip install -r requirements.txt
