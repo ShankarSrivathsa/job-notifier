@@ -2,6 +2,7 @@ requests>=2.31.0
 
 # ADK
 google-adk>=1.17.0,<2.0.0
+litellm>=1.84
 
 # Data validation and structured outputs
 pydantic>=2.7.0
