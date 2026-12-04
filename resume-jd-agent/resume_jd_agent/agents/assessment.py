@@ -1,11 +1,9 @@
-
 import os
 import json
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
-from google.adk.models import LiteLlm
 from google.adk.agents import BaseAgent, LlmAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
@@ -43,39 +41,79 @@ def get_job_description(
     tool_context: ToolContext,
     fallback_description: str = "",
 ) -> dict:
-    """Retrieve or accept and store the job description."""
+    """Use supplied JD text unless it appears truncated; then try the URL."""
+
+    fallback = (fallback_description or "").strip()
+    job_url = (url or "").strip()
+
+    looks_truncated = bool(
+        fallback and (
+            fallback.endswith(("…", "..."))
+            or "[description truncated]" in fallback.lower()
+        )
+    )
+
+    warning = ""
 
     try:
-        if fallback_description.strip():
-            jd = fallback_description.strip()
+        if fallback and not looks_truncated:
+            jd = fallback
+            source = "provided_description"
 
-        elif url.strip():
-            jd = retrieve_jd(url)
+        elif job_url:
+            try:
+                jd = retrieve_jd(job_url)
+                source = "job_url"
+
+            except ValueError as exc:
+                if not fallback:
+                    raise
+
+                jd = fallback
+                source = "truncated_fallback"
+
+                warning = (
+                    "The supplied job-board description appears truncated, "
+                    "and full-page retrieval failed. Assess only requirements "
+                    "explicitly visible in the available text; treat omitted "
+                    f"details as unknown. Retrieval error: {exc}"
+                )
+
+        elif fallback:
+            jd = fallback
+            source = "provided_description"
+
+            if looks_truncated:
+                warning = (
+                    "The supplied job description appears truncated and no URL "
+                    "was available to retrieve the complete posting. Treat "
+                    "requirements not visible in the text as unknown."
+                )
 
         else:
             return {
                 "status": "missing_input",
-                "message": (
-                    "Provide a job URL or paste the job description."
-                ),
+                "message": "Provide a job URL or paste the job description.",
             }
 
         tool_context.state["temp:job_description"] = jd
+        tool_context.state["temp:job_description_warning"] = warning
 
         return {
             "status": "success",
+            "source": source,
             "job_description": jd,
+            "warning": warning or None,
         }
 
     except ValueError as exc:
         tool_context.state["temp:job_description"] = None
+        tool_context.state["temp:job_description_warning"] = str(exc)
 
         return {
             "status": "retrieval_failed",
             "message": str(exc),
-            "instruction": (
-                "Ask the user to paste the complete job description."
-            ),
+            "instruction": "Ask for the complete job description.",
         }
 
 
@@ -111,21 +149,21 @@ intake_agent = LlmAgent(
         "- A complete job description pasted directly "
         "by the user.\n\n"
 
-        "3. If the user provides a URL:\n"
+        "3. If both a job URL and description text are provided:\n"
+        "- Call get_job_description with the actual URL and the "
+        "description as fallback_description.\n"
+        "- The tool will use the supplied text unless it appears "
+        "truncated, in which case it will try the URL.\n\n"
+
+        "4. If only a job URL is provided:\n"
         "- Call get_job_description with the URL.\n"
-        "- If retrieval fails, ask the user to paste "
-        "the full JD.\n\n"
+        "- If retrieval fails, ask for the complete JD.\n\n"
 
-        "4. If the user directly pastes a JD:\n"
-        "- Do not ask for a URL.\n"
-        "- Pass the pasted text as fallback_description "
-        "to get_job_description.\n"
-        "- Pass an empty string for url.\n\n"
+        "5. If only JD text is provided:\n"
+        "- Pass it as fallback_description and use an empty URL.\n\n"
 
-        "5. Do not perform eligibility or matching "
-        "assessments.\n\n"
-
-        "6. Confirm when both assessment inputs are loaded."
+        "6. Do not perform eligibility or matching assessments.\n\n"
+        "7. Confirm when both assessment inputs are loaded."
     ),
     tools=[
         get_candidate_profile,
@@ -152,6 +190,9 @@ eligibility_agent = LlmAgent(
 
         "JOB DESCRIPTION:\n"
         "{temp:job_description}\n\n"
+
+        "JOB DESCRIPTION RETRIEVAL NOTE:\n"
+        "{temp:job_description_warning}\n\n"
 
         "CANDIDATE PROFILE:\n"
         "{temp:candidate_profile}\n\n"
@@ -186,6 +227,9 @@ eligibility_agent = LlmAgent(
         "DECISION RULES:\n"
         "- Every decision must be supported by evidence.\n"
         "- Missing candidate facts are unknown, not failures.\n"
+        "- If the retrieval note says the JD may be incomplete, do not "
+        "treat omitted requirements as satisfied or failed; use uncertain "
+        "when an important mandatory condition cannot be verified.\n"
         "- Never invent CGPA, backlog status, graduation year, "
         "experience, or placement restrictions.\n"
         "- Skill similarity cannot override mandatory "
@@ -202,7 +246,7 @@ eligibility_agent = LlmAgent(
         "structured output."
     ),
     output_schema=JDEligibilityAnalysis,
-    output_key="temp:jd_eligibility_analysis",
+    output_key="jd_eligibility_analysis",
 )
 
 
@@ -222,7 +266,7 @@ matching_agent = LlmAgent(
         "{temp:candidate_profile}\n\n"
 
         "Compare it against these extracted job requirements:\n"
-        "{temp:job_requirements}\n\n"
+        "{job_requirements}\n\n"
 
         "Evaluate:\n"
         "- Matched skills.\n"
@@ -284,9 +328,9 @@ class ConditionalAssessmentAgent(BaseAgent):
                 if ctx.should_pause_invocation(event):
                     return
 
-        # Read combined structured output.
+        # Read the combined structured output.
         result = ctx.session.state.get(
-            "temp:jd_eligibility_analysis"
+            "jd_eligibility_analysis"
         )
 
         if isinstance(result, str):
@@ -326,13 +370,13 @@ class ConditionalAssessmentAgent(BaseAgent):
 
         status = validated_eligibility.status
 
-        # Store results using the existing state keys.
+        # Store results using persistent session-state keys.
         ctx.session.state[
-            "temp:job_requirements"
+            "job_requirements"
         ] = requirements
 
         ctx.session.state[
-            "temp:eligibility_assessment"
+            "eligibility_assessment"
         ] = validated_eligibility.model_dump()
 
         # Ineligible candidates do not need matching.

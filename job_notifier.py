@@ -63,7 +63,9 @@ INDIA_SIGNALS = [
 ADZUNA_COUNTRY = "in"
 SEEN_JOBS_FILE = ROOT / "seen_jobs.json"
 PROFILE_PATH = Path(os.getenv("PROFILE_PATH", "data/candidate_profile.json"))
-APP_NAME = "job_notifier_assessment"
+
+# Matches the inferred ADK app name from the agents directory.
+APP_NAME = "agents"
 USER_ID = "job_notifier"
 
 
@@ -218,13 +220,17 @@ def fetch_arbeitnow_jobs() -> list[dict]:
 def create_assessment_runner() -> Runner:
     if not os.getenv("GROQ_API_KEY"):
         raise EnvironmentError("GROQ_API_KEY is required for the ADK/LiteLLM assessment.")
+
     profile_path = PROFILE_PATH if PROFILE_PATH.is_absolute() else ROOT / PROFILE_PATH
+
     if not profile_path.exists():
         raise FileNotFoundError(
             f"Candidate profile not found: {profile_path}. "
             "Make candidate_profile.json available to the workflow before running."
         )
+
     os.environ["PROFILE_PATH"] = str(profile_path)
+
     return Runner(
         agent=job_assessment_pipeline,
         app_name=APP_NAME,
@@ -233,75 +239,74 @@ def create_assessment_runner() -> Runner:
 
 
 async def assess_job(runner: Runner, job: dict) -> dict:
-    """Run the existing pipeline and extract its structured session state."""
+    """Run the ADK pipeline and read its persistent structured results."""
     session_service = runner.session_service
-    session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
 
-    # The API already provides JD text. Pass it as pasted text so the agent
-    # does not need to scrape the job board URL again.
+    session = await session_service.create_session(
+        app_name=APP_NAME,
+        user_id=USER_ID,
+    )
+
+    description = clean_text(job.get("description", ""))
+
     prompt = (
-        "Assess this job using the configured candidate profile. The complete "
-        "job description is pasted below. Call get_job_description with an "
-        "empty URL and this text as fallback_description. Do not ask the user "
-        "questions. Complete JD analysis and eligibility assessment; run resume "
-        "matching when eligibility is eligible or uncertain.\n\n"
+        "Assess this job using the configured candidate profile. "
+        "The job URL and the source-provided description are both supplied. "
+        "Call get_job_description with the actual URL and the supplied text "
+        "as fallback_description. The tool will try the URL if the fallback "
+        "text appears truncated. Do not ask the user questions. Complete JD "
+        "analysis and eligibility assessment; run resume matching only when "
+        "eligibility is eligible or uncertain.\n\n"
         f"JOB TITLE: {job.get('title', '')}\n"
         f"COMPANY: {job.get('company', '')}\n"
         f"JOB URL: {job.get('url', '')}\n"
         f"LOCATION: {job.get('location', '')}\n"
-        f"JOB DESCRIPTION:\n{clean_text(job.get('description', ''))}"
+        f"JOB DESCRIPTION:\n{description}"
     )
-    message = types.Content(role="user", parts=[types.Part(text=prompt)])
 
-    eligibility_from_event = {}
-    matching_from_event = {}
-    async for event in runner.run_async(
+    message = types.Content(
+        role="user",
+        parts=[types.Part(text=prompt)],
+    )
+
+    # Do not log full ADK events: they can contain private profile data and
+    # internal model content. The pipeline writes final results to session state.
+    async for _event in runner.run_async(
         user_id=USER_ID,
         session_id=session.id,
         new_message=message,
     ):
-        # The pipeline currently stores eligibility under a temp: key. ADK
-        # intentionally does not persist temp: state after an invocation, so
-        # capture the structured agent responses from their emitted events.
-
-        logging.info(
-            "ADK EVENT | author=%s | final=%s | content=%r | actions=%r",
-            event.author,
-            getattr(event, "is_final_response", None),
-            getattr(event, "content", None),
-            getattr(event, "actions", None),
-        )
-        
-        if event.author in {"eligibility_agent", "matching_agent"}:
-            content = getattr(event, "content", None)
-            parts = getattr(content, "parts", None) or []
-            event_text = "\n".join(
-                part.text for part in parts if getattr(part, "text", None)
-            )
-            parsed = as_dict(event_text)
-            if event.author == "eligibility_agent" and parsed:
-                eligibility_from_event = parsed
-            elif event.author == "matching_agent" and parsed:
-                matching_from_event = parsed
+        pass
 
     completed = await session_service.get_session(
         app_name=APP_NAME,
         user_id=USER_ID,
         session_id=session.id,
     )
+
     state = completed.state
-    eligibility = eligibility_from_event or as_dict(
-        state.get("temp:eligibility_assessment")
-    )
-    matching = matching_from_event or as_dict(state.get("match_assessment"))
+
+    eligibility = as_dict(state.get("eligibility_assessment"))
+    matching = as_dict(state.get("match_assessment"))
 
     status = eligibility.get("status")
-    if status not in {"eligible", "uncertain", "ineligible"}:
-        raise ValueError(f"ADK returned invalid eligibility status: {status!r}")
-    if status in {"eligible", "uncertain"} and not matching:
-        raise ValueError(f"ADK produced no matching assessment for {job.get('title')}")
 
-    return {"eligibility": eligibility, "matching": matching}
+    if status not in {"eligible", "uncertain", "ineligible"}:
+        available_keys = ", ".join(sorted(state.keys()))
+        raise ValueError(
+            "ADK completed without a valid persistent eligibility assessment. "
+            f"Received status={status!r}; state keys: [{available_keys}]"
+        )
+
+    if status in {"eligible", "uncertain"} and not matching:
+        raise ValueError(
+            f"ADK produced no matching assessment for {job.get('title')}"
+        )
+
+    return {
+        "eligibility": eligibility,
+        "matching": matching,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +320,10 @@ def load_seen_ids() -> set[str]:
 
 
 def save_seen_ids(ids: set[str]) -> None:
-    SEEN_JOBS_FILE.write_text(json.dumps(sorted(ids), indent=2), encoding="utf-8")
+    SEEN_JOBS_FILE.write_text(
+        json.dumps(sorted(ids), indent=2),
+        encoding="utf-8",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +336,7 @@ def render_job_details(job: dict) -> str:
     location = html.escape(job.get("location") or "Not specified")
     source = html.escape(job.get("source") or "Unknown")
     description = html.escape(clean_text(job.get("description", ""), 650))
+
     return (
         f"<h3>{title} — {company}</h3>"
         f"<p><b>Location:</b> {location}<br>"
@@ -342,8 +351,10 @@ def render_job_details(job: dict) -> str:
 def render_eligible(item: dict, number: int) -> str:
     job, result = item["job"], item["assessment"]
     eligibility, match = result["eligibility"], result["matching"]
+
     score = match.get("match_score")
     score_text = f"{score}/100" if score is not None else "Not provided"
+
     return (
         f"<section><p><b>Job #{number}</b></p>{render_job_details(job)}"
         f"<p><b>Eligibility:</b> Eligible<br><b>Resume-JD match score:</b> {html.escape(score_text)}</p>"
@@ -362,9 +373,11 @@ def render_eligible(item: dict, number: int) -> str:
 def render_uncertain(item: dict, number: int) -> str:
     job, result = item["job"], item["assessment"]
     eligibility, match = result["eligibility"], result["matching"]
+
     score = match.get("match_score")
     score_text = f"{score}/100" if score is not None else "Not provided"
     unknowns = eligibility.get("unknown_conditions") or []
+
     evidence = []
     for row in eligibility.get("evidence", []) or []:
         if isinstance(row, dict):
@@ -373,11 +386,13 @@ def render_uncertain(item: dict, number: int) -> str:
                 f"{row.get('candidate_evidence') or 'No candidate evidence found'} "
                 f"({row.get('assessment', 'uncertain')})"
             )
+
     improvements = unique_items(
         (match.get("missing_required_skills") or [])
         + (match.get("missing_preferred_skills") or [])
         + (match.get("weaknesses") or [])
     )
+
     body = (
         f"<section><p><b>Job #{number}</b></p>{render_job_details(job)}"
         f"<p><b>Eligibility:</b> Uncertain<br><b>Resume-JD match score:</b> {html.escape(score_text)}</p>"
@@ -385,6 +400,7 @@ def render_uncertain(item: dict, number: int) -> str:
         f"{html_list('Conditions to verify', unknowns)}"
         f"{html_list('Eligibility evidence', evidence)}"
     )
+
     if improvements:
         body += html_list("Things to improve", improvements)
     else:
@@ -392,11 +408,13 @@ def render_uncertain(item: dict, number: int) -> str:
             "<p><b>Things to improve:</b> No specific skill gaps were identified. "
             "Resolve the eligibility uncertainties before applying.</p>"
         )
+
     body += (
         f"{html_list('Matched skills', match.get('matched_skills'))}"
         f"{html_list('Transferable skills', match.get('transferable_skills'))}"
         "</section><hr>"
     )
+
     return body
 
 
@@ -404,8 +422,12 @@ def send_email(eligible_jobs: list[dict], uncertain_jobs: list[dict]) -> bool:
     sender = os.getenv("GMAIL_ADDRESS")
     app_password = os.getenv("GMAIL_APP_PASSWORD")
     recipient = os.getenv("NOTIFY_EMAIL", sender)
+
     if not sender or not app_password or not recipient:
-        logging.error("Email not sent: configure GMAIL_ADDRESS, GMAIL_APP_PASSWORD and NOTIFY_EMAIL.")
+        logging.error(
+            "Email not sent: configure GMAIL_ADDRESS, "
+            "GMAIL_APP_PASSWORD and NOTIFY_EMAIL."
+        )
         return False
 
     message = MIMEMultipart("alternative")
@@ -417,14 +439,22 @@ def send_email(eligible_jobs: list[dict], uncertain_jobs: list[dict]) -> bool:
     message["To"] = recipient
 
     parts = ["<html><body><h2>Eligible Jobs</h2>"]
+
     if eligible_jobs:
-        parts.extend(render_eligible(item, i) for i, item in enumerate(eligible_jobs, 1))
+        parts.extend(
+            render_eligible(item, i)
+            for i, item in enumerate(eligible_jobs, 1)
+        )
     else:
         parts.append("<p>No eligible jobs found in this run.</p>")
 
     parts.append("<h2>Uncertain</h2>")
+
     if uncertain_jobs:
-        parts.extend(render_uncertain(item, i) for i, item in enumerate(uncertain_jobs, 1))
+        parts.extend(
+            render_uncertain(item, i)
+            for i, item in enumerate(uncertain_jobs, 1)
+        )
     else:
         parts.append("<p>No uncertain jobs found in this run.</p>")
 
@@ -432,17 +462,23 @@ def send_email(eligible_jobs: list[dict], uncertain_jobs: list[dict]) -> bool:
         "<p style='color:#666;font-size:12px'>AI-generated decision support only. "
         "Verify uncertain eligibility requirements with the employer.</p></body></html>"
     )
+
     message.attach(MIMEText("".join(parts), "html", "utf-8"))
 
     context = ssl.create_default_context()
+
     with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
         server.starttls(context=context)
         server.login(sender, app_password)
         server.sendmail(sender, recipient, message.as_string())
+
     logging.info(
         "Sent %d eligible and %d uncertain jobs to %s.",
-        len(eligible_jobs), len(uncertain_jobs), recipient,
+        len(eligible_jobs),
+        len(uncertain_jobs),
+        recipient,
     )
+
     return True
 
 
@@ -455,25 +491,39 @@ async def assess_new_jobs(new_jobs: list[dict]):
     eligible, uncertain, processed_ids = [], [], set()
 
     for index, job in enumerate(new_jobs, 1):
-        logging.info("Assessing %d/%d: %s — %s", index, len(new_jobs), job.get("title"), job.get("company"))
+        logging.info(
+            "Assessing %d/%d: %s — %s",
+            index,
+            len(new_jobs),
+            job.get("title"),
+            job.get("company"),
+        )
+
         try:
             result = await assess_job(runner, job)
         except Exception:
-            logging.exception("Assessment failed for %s; it will be retried next run.", job.get("id"))
+            logging.exception(
+                "Assessment failed for %s; it will be retried next run.",
+                job.get("id"),
+            )
             continue
 
         processed_ids.add(job["id"])
         item = {"job": job, "assessment": result}
         status = result["eligibility"]["status"]
+
         if status == "eligible":
             eligible.append(item)
         elif status == "uncertain":
             uncertain.append(item)
         else:
-            logging.info("Excluded ineligible job: %s — %s", job.get("title"), job.get("company"))
+            logging.info(
+                "Excluded ineligible job: %s — %s",
+                job.get("title"),
+                job.get("company"),
+            )
 
     return eligible, uncertain, processed_ids
-
 
 
 def main() -> None:
@@ -491,6 +541,7 @@ def main() -> None:
     deduped = {}
     for job in jobs:
         deduped.setdefault(job["id"], job)
+
     jobs = list(deduped.values())
     logging.info("%d unique jobs after deduplication.", len(jobs))
 
@@ -505,6 +556,7 @@ def main() -> None:
             f"{job.get('title', '')} {job.get('description', '')}"
         )
     ]
+
     logging.info(
         "%d India-based AI/ML jobs remain after pre-filtering.",
         len(role_jobs),
