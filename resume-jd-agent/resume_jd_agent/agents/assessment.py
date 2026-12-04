@@ -8,6 +8,8 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
+import requests
+
 from google.adk.agents import BaseAgent, LlmAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
@@ -18,6 +20,9 @@ from resume_jd_agent.schemas.assessment import (
     EligibilityAssessment,
     JDEligibilityAnalysis,
     MatchAssessment,
+)
+from resume_jd_agent.services.eligibility_rules import (
+    get_ineligibility_reason,
 )
 from resume_jd_agent.services.jd_retriever import retrieve_jd
 from resume_jd_agent.services.profile_manager import load_candidate_profile
@@ -163,7 +168,6 @@ eligibility_agent = LlmAgent(
     ),
     output_schema=JDEligibilityAnalysis,
     output_key="jd_eligibility_analysis",
-    
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=4096,
         temperature=0.2,
@@ -268,6 +272,33 @@ class ConditionalAssessmentAgent(BaseAgent):
             raise ValueError(
                 "Job description is missing after intake."
             )
+
+        # Stage 0: Apply deterministic eligibility rules before LLM calls.
+        deterministic_reason = get_ineligibility_reason(
+            title=str(state.get("temp:job_title", "")),
+            description=str(state["temp:job_description"]),
+        )
+
+        if deterministic_reason:
+            rejected_assessment = EligibilityAssessment(
+                status="ineligible",
+                failed_conditions=[deterministic_reason],
+                reasoning=(
+                    "Rejected by deterministic eligibility rules: "
+                    f"{deterministic_reason}"
+                ),
+            )
+
+            state["eligibility_assessment"] = (
+                rejected_assessment.model_dump()
+            )
+
+            logger.info(
+                "Deterministically rejected job: %s",
+                deterministic_reason,
+            )
+
+            return
 
         # Stage 1: Extract requirements and assess eligibility.
         async with aclosing(

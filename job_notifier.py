@@ -17,6 +17,16 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 import requests
+import sys
+from pathlib import Path
+
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parent / "resume-jd-agent"),
+)
+from resume_jd_agent.services.eligibility_rules import (
+    get_ineligibility_reason,
+)
 
 load_dotenv()
 
@@ -499,6 +509,7 @@ async def run_assessment_once(
     initial_state = {
         "temp:candidate_profile": candidate_profile,
         "temp:job_description": jd,
+        "temp:job_title": job.get("title", ""),
     }
 
     session = await runner.session_service.create_session(
@@ -1073,12 +1084,49 @@ def main() -> None:
         )
     ]
 
+    filtered_jobs = []
+    deterministically_rejected_ids = set()
+
+    for job in role_jobs:
+        reason = get_ineligibility_reason(
+            title=job.get("title", ""),
+            description=clean_text(
+                job.get("description", "")
+            ),
+        )
+
+        if reason:
+            logging.info(
+                "Deterministically excluded: %s — %s | Reason: %s",
+                job.get("title"),
+                job.get("company"),
+                reason,
+            )
+            deterministically_rejected_ids.add(job["id"])
+            continue
+
+        filtered_jobs.append(job)
+
+    role_jobs = filtered_jobs
+
     logging.info(
         "%d India-based AI/ML jobs remain after pre-filtering.",
         len(role_jobs),
     )
 
     seen = load_seen_ids()
+    newly_rejected_ids = (
+        deterministically_rejected_ids - seen
+    )
+
+    if newly_rejected_ids:
+        seen.update(newly_rejected_ids)
+        save_seen_ids(seen)
+
+        logging.info(
+            "Marked %d deterministically rejected jobs as seen.",
+            len(newly_rejected_ids),
+        )
 
     new_jobs = [
         job
