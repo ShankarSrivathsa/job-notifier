@@ -163,12 +163,10 @@ eligibility_agent = LlmAgent(
     ),
     output_schema=JDEligibilityAnalysis,
     output_key="jd_eligibility_analysis",
-    generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=1200,
-        temperature=0.1,
-    ),
+    
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=4096,
+        temperature=0.2,
     ),
 )
 
@@ -205,11 +203,8 @@ matching_agent = LlmAgent(
     output_schema=MatchAssessment,
     output_key="match_assessment",
     generate_content_config=genai_types.GenerateContentConfig(
-        max_output_tokens=900,
-        temperature=0.1,
-    ),
-    generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=4096,
+        temperature=0.2,
     ),
 )
 
