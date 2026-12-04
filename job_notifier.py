@@ -263,6 +263,15 @@ async def assess_job(runner: Runner, job: dict) -> dict:
         # The pipeline currently stores eligibility under a temp: key. ADK
         # intentionally does not persist temp: state after an invocation, so
         # capture the structured agent responses from their emitted events.
+
+        logging.info(
+            "ADK EVENT | author=%s | final=%s | content=%r | actions=%r",
+            event.author,
+            getattr(event, "is_final_response", None),
+            getattr(event, "content", None),
+            getattr(event, "actions", None),
+        )
+        
         if event.author in {"eligibility_agent", "matching_agent"}:
             content = getattr(event, "content", None)
             parts = getattr(content, "parts", None) or []
