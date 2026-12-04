@@ -1,13 +1,27 @@
+
 from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from resume_jd_agent.schemas.job import JobRequirements
 
 
 class EvidenceItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
     requirement: str
     candidate_evidence: str | None = None
-    source: Literal["resume", "candidate_profile", "job_description", "not_found"]
-    assessment: Literal["satisfied", "not_satisfied", "uncertain"]
+    source: Literal[
+        "resume",
+        "candidate_profile",
+        "job_description",
+        "not_found",
+    ]
+    assessment: Literal[
+        "satisfied",
+        "not_satisfied",
+        "uncertain",
+    ]
 
 
 class EligibilityAssessment(BaseModel):
@@ -19,6 +33,15 @@ class EligibilityAssessment(BaseModel):
     unknown_conditions: list[str] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
     reasoning: str
+
+
+class JDEligibilityAnalysis(EligibilityAssessment):
+    """
+    Combined output containing extracted job requirements
+    and the candidate's eligibility assessment.
+    """
+
+    requirements: JobRequirements
 
 
 class MatchAssessment(BaseModel):
@@ -44,12 +67,20 @@ class JobAssessment(BaseModel):
     eligibility: EligibilityAssessment
     matching: MatchAssessment | None = None
     recommendation: Literal[
-        "strong_match", "potential_match", "weak_match",
-        "not_eligible", "needs_review",
+        "strong_match",
+        "potential_match",
+        "weak_match",
+        "not_eligible",
+        "needs_review",
     ]
 
     @model_validator(mode="after")
     def check_recommendation(self):
-        if self.eligibility.status == "ineligible" and self.recommendation != "not_eligible":
-            raise ValueError("Ineligible candidates must receive not_eligible.")
+        if (
+            self.eligibility.status == "ineligible"
+            and self.recommendation != "not_eligible"
+        ):
+            raise ValueError(
+                "Ineligible candidates must receive not_eligible."
+            )
         return self
