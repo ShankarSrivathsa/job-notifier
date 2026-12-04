@@ -1,6 +1,8 @@
+
 """Conditional resume-JD assessment pipeline."""
 
 import json
+import logging
 import os
 
 from collections.abc import AsyncGenerator
@@ -17,27 +19,21 @@ from resume_jd_agent.schemas.assessment import (
     JDEligibilityAnalysis,
     MatchAssessment,
 )
-
 from resume_jd_agent.services.jd_retriever import retrieve_jd
 from resume_jd_agent.services.profile_manager import load_candidate_profile
 
 
-# ---------------------------------------------------------------------------
-# Assessment input tools
-# ---------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
 
-def get_candidate_profile(
-    tool_context: ToolContext,
-) -> dict:
-    """Load and store the candidate profile."""
 
+def get_candidate_profile(tool_context: ToolContext) -> dict:
+    """Load and store the candidate profile in temporary session state."""
     profile = load_candidate_profile()
-
     tool_context.state["temp:candidate_profile"] = profile
 
     return {
         "status": "success",
-        "candidate_profile": profile,
+        "message": "Candidate profile loaded.",
     }
 
 
@@ -46,15 +42,13 @@ def get_job_description(
     tool_context: ToolContext,
     fallback_description: str = "",
 ) -> dict:
-    """Retrieve or accept and store the job description."""
+    """Retrieve a job description or accept a pasted description."""
 
     try:
         if fallback_description.strip():
             jd = fallback_description.strip()
-
         elif url.strip():
             jd = retrieve_jd(url)
-
         else:
             return {
                 "status": "missing_input",
@@ -63,14 +57,17 @@ def get_job_description(
                 ),
             }
 
+        if not jd or not jd.strip():
+            raise ValueError("The retrieved job description was empty.")
+
         tool_context.state["temp:job_description"] = jd
 
         return {
             "status": "success",
-            "job_description": jd,
+            "message": "Job description loaded.",
         }
 
-    except ValueError as exc:
+    except (ValueError, requests.RequestException) as exc:
         tool_context.state["temp:job_description"] = None
 
         return {
@@ -82,48 +79,24 @@ def get_job_description(
         }
 
 
-# ---------------------------------------------------------------------------
-# Model configuration
-# ---------------------------------------------------------------------------
+MODEL = os.getenv("ADK_MODEL", "groq/openai/gpt-oss-120b")
 
-MODEL = os.getenv(
-    "ADK_MODEL",
-    "groq/openai/gpt-oss-120b",
-)
-
-
-# ---------------------------------------------------------------------------
-# Agent 1: Intake
-# Used for interactive/manual assessments.
-# Automated notifier runs bypass this agent because their inputs
-# are already loaded into session state.
-# ---------------------------------------------------------------------------
 
 intake_agent = LlmAgent(
     name="intake_agent",
     model=MODEL,
     description=(
-        "Loads the candidate profile and retrieves "
-        "the job description."
+        "Loads the candidate profile and retrieves the job description."
     ),
     instruction=(
         "Prepare the assessment inputs.\n\n"
-
-        "1. Load the candidate profile using "
-        "get_candidate_profile.\n\n"
-
-        "2. Accept either a job posting URL or a "
-        "job description pasted directly by the user.\n\n"
-
-        "3. If the user provides a URL, call "
-        "get_job_description with that URL.\n\n"
-
-        "4. If the user pastes a job description, pass "
-        "it as fallback_description and use an empty URL.\n\n"
-
-        "5. Do not perform eligibility or resume matching.\n\n"
-
-        "6. Confirm when both inputs are loaded."
+        "1. Load the candidate profile using get_candidate_profile.\n"
+        "2. Accept either a job posting URL or a pasted job description.\n"
+        "3. If a URL is provided, call get_job_description with that URL.\n"
+        "4. If a JD is pasted, pass it as fallback_description and use an empty URL.\n"
+        "5. If retrieval fails, ask the user to paste the JD.\n"
+        "6. Do not perform eligibility or resume matching.\n"
+        "7. Confirm when both inputs are loaded."
     ),
     tools=[
         get_candidate_profile,
@@ -137,76 +110,59 @@ intake_agent = LlmAgent(
 )
 
 
-# ---------------------------------------------------------------------------
-# Agent 2: Combined JD analysis + eligibility
-# ---------------------------------------------------------------------------
-
 eligibility_agent = LlmAgent(
     name="eligibility_agent",
     model=MODEL,
     description=(
-        "Extracts job requirements and assesses "
-        "candidate eligibility in one analysis."
+        "Extracts job requirements and assesses candidate eligibility."
     ),
     instruction=(
-        "Analyze the retrieved job description and candidate profile.\n\n"
-
+        "Analyze the supplied job description and candidate profile.\n\n"
         "JOB DESCRIPTION:\n"
         "{temp:job_description}\n\n"
-
         "CANDIDATE PROFILE:\n"
         "{temp:candidate_profile}\n\n"
-
         "TASK 1 — JOB REQUIREMENTS\n"
-        "Extract these details from the job description:\n"
-        "- Job title and company.\n"
+        "Extract the following information from the job description:\n"
+        "- Job title and company, if available.\n"
         "- Role category.\n"
         "- Required skills.\n"
         "- Preferred skills.\n"
         "- Education requirements.\n"
         "- Minimum and maximum experience requirements.\n"
         "- Graduation year restrictions.\n"
+        "- CGPA or academic requirements.\n"
+        "- Backlog restrictions.\n"
         "- Location and work mode.\n"
         "- Mandatory conditions.\n"
         "- Preferred conditions.\n"
         "- Ambiguities and missing information.\n"
         "- Supporting evidence from the JD.\n\n"
-
-        "Do not invent requirements or infer restrictions "
-        "that are not explicitly stated.\n\n"
-
+        "Do not invent requirements or infer unstated restrictions.\n"
+        "Distinguish mandatory requirements from preferred requirements.\n\n"
         "TASK 2 — CANDIDATE ELIGIBILITY\n"
-        "Compare the candidate profile against mandatory "
-        "job requirements.\n\n"
-
-        "Return one status:\n"
+        "Compare the candidate profile against the mandatory requirements.\n\n"
+        "Return exactly one eligibility status:\n"
         "- eligible\n"
         "- ineligible\n"
         "- uncertain\n\n"
-
         "DECISION RULES\n"
         "- Every decision must be supported by evidence.\n"
         "- Missing candidate facts are unknown, not failures.\n"
-        "- Never invent CGPA, backlog status, graduation year, "
-        "experience, or placement restrictions.\n"
-        "- Skill similarity cannot override mandatory conditions.\n"
-        "- Distinguish mandatory requirements from preferred ones.\n"
-        "- If an important mandatory condition cannot be verified, "
-        "use uncertain.\n"
-        "- Mark ineligible only when the candidate clearly fails "
-        "a mandatory condition.\n"
-        "- If the supplied JD is an excerpt, do not assume that "
-        "omitted requirements are absent.\n\n"
-
-        "Return the extracted requirements and eligibility "
-        "assessment in the requested structured output."
+        "- Never invent CGPA, backlog status, graduation year, experience, "
+        "or placement restrictions.\n"
+        "- Do not assume a missing CGPA means the candidate is ineligible.\n"
+        "- Do not treat preferred requirements as mandatory.\n"
+        "- Skill similarity cannot override mandatory eligibility conditions.\n"
+        "- If an important mandatory condition cannot be verified, use uncertain.\n"
+        "- Mark ineligible only when the candidate clearly fails a mandatory condition.\n"
+        "- If the supplied JD is an excerpt, do not assume omitted requirements "
+        "are absent.\n\n"
+        "Return the extracted requirements and eligibility assessment "
+        "using the required structured output schema."
     ),
     output_schema=JDEligibilityAnalysis,
-
-    # Persistent state key: the custom pipeline reads this
-    # after the agent completes.
     output_key="jd_eligibility_analysis",
-
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=1200,
         temperature=0.1,
@@ -214,24 +170,18 @@ eligibility_agent = LlmAgent(
 )
 
 
-# ---------------------------------------------------------------------------
-# Agent 3: Resume-JD matching
-# ---------------------------------------------------------------------------
-
 matching_agent = LlmAgent(
     name="matching_agent",
     model=MODEL,
     description=(
-        "Evaluates candidate skills and projects "
-        "against extracted job requirements."
+        "Evaluates candidate skills and projects against job requirements."
     ),
     instruction=(
-        "Evaluate the candidate profile:\n"
+        "Evaluate the candidate profile against the extracted job requirements.\n\n"
+        "CANDIDATE PROFILE:\n"
         "{temp:candidate_profile}\n\n"
-
-        "Compare it against these extracted job requirements:\n"
+        "JOB REQUIREMENTS:\n"
         "{job_requirements}\n\n"
-
         "Evaluate:\n"
         "- Matched skills.\n"
         "- Missing required skills.\n"
@@ -240,16 +190,13 @@ matching_agent = LlmAgent(
         "- Relevant projects.\n"
         "- Experience alignment.\n"
         "- Strengths and weaknesses.\n\n"
-
         "Use only evidence from the candidate profile.\n"
         "Distinguish direct matches from transferable skills.\n"
-        "Do not claim skills merely because they appear "
-        "in the job description.\n\n"
-
+        "Do not claim skills merely because they appear in the JD.\n"
+        "Do not invent work experience or project experience.\n\n"
         "Give a reasoned match score from 0 to 100.\n"
-        "Explain the scoring. This score is not a hiring probability.\n\n"
-
-        "Keep the explanation concise and evidence-based.\n"
+        "Explain the scoring. This score is not a hiring probability.\n"
+        "Keep the explanation concise and evidence-based.\n\n"
         "Return only the requested structured output."
     ),
     output_schema=MatchAssessment,
@@ -261,11 +208,7 @@ matching_agent = LlmAgent(
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def normalize_structured_output(value):
+def normalize_structured_output(value) -> dict:
     """Convert ADK/Pydantic structured output into a dictionary."""
 
     if isinstance(value, str):
@@ -281,43 +224,31 @@ def normalize_structured_output(value):
 
     if not isinstance(value, dict):
         raise ValueError(
-            "ADK returned an invalid structured output."
+            "Expected structured output as a dictionary; "
+            f"received {type(value).__name__}."
         )
 
     return value
 
 
-# ---------------------------------------------------------------------------
-# Conditional assessment pipeline
-# ---------------------------------------------------------------------------
-
 class ConditionalAssessmentAgent(BaseAgent):
-    """Runs intake when needed, then eligibility and conditional matching."""
+    """Runs intake if needed, then eligibility and conditional matching."""
 
     async def _run_async_impl(
         self,
         ctx: InvocationContext,
     ) -> AsyncGenerator[Event, None]:
 
-        # -----------------------------------------------------
-        # Stage 1: Intake only when inputs are not preloaded.
-        # The automated notifier preloads both inputs and skips
-        # the intake LLM call entirely.
-        # -----------------------------------------------------
+        state = ctx.session.state
 
-        has_profile = bool(
-            ctx.session.state.get("temp:candidate_profile")
-        )
+        has_profile = bool(state.get("temp:candidate_profile"))
+        has_jd = bool(state.get("temp:job_description"))
 
-        has_jd = bool(
-            ctx.session.state.get("temp:job_description")
-        )
-
+        # Automated notifier runs already supply both inputs.
+        # Manual runs use the intake agent.
         if not (has_profile and has_jd):
-            intake = self.sub_agents[0]
-
             async with aclosing(
-                intake.run_async(ctx)
+                self.sub_agents[0].run_async(ctx)
             ) as agen:
                 async for event in agen:
                     yield event
@@ -325,21 +256,21 @@ class ConditionalAssessmentAgent(BaseAgent):
                     if ctx.should_pause_invocation(event):
                         return
 
-        # Stop if either input is unavailable.
-        if not ctx.session.state.get("temp:candidate_profile"):
-            return
+        state = ctx.session.state
 
-        if not ctx.session.state.get("temp:job_description"):
-            return
+        if not state.get("temp:candidate_profile"):
+            raise ValueError(
+                "Candidate profile is missing after intake."
+            )
 
-        # -----------------------------------------------------
-        # Stage 2: Combined JD analysis and eligibility.
-        # -----------------------------------------------------
+        if not state.get("temp:job_description"):
+            raise ValueError(
+                "Job description is missing after intake."
+            )
 
-        eligibility_agent_instance = self.sub_agents[1]
-
+        # Stage 1: Extract requirements and assess eligibility.
         async with aclosing(
-            eligibility_agent_instance.run_async(ctx)
+            self.sub_agents[1].run_async(ctx)
         ) as agen:
             async for event in agen:
                 yield event
@@ -347,15 +278,17 @@ class ConditionalAssessmentAgent(BaseAgent):
                 if ctx.should_pause_invocation(event):
                     return
 
-        result = ctx.session.state.get(
-            "jd_eligibility_analysis"
-        )
+        state = ctx.session.state
 
-        result = normalize_structured_output(result)
+        raw_result = state.get("jd_eligibility_analysis")
 
-        # -----------------------------------------------------
-        # Extract job requirements.
-        # -----------------------------------------------------
+        if raw_result is None:
+            raise ValueError(
+                "Eligibility agent completed without storing "
+                "'jd_eligibility_analysis'."
+            )
+
+        result = normalize_structured_output(raw_result)
 
         requirements = result.get("requirements")
 
@@ -364,13 +297,8 @@ class ConditionalAssessmentAgent(BaseAgent):
 
         if not isinstance(requirements, dict):
             raise ValueError(
-                "Missing or invalid job requirements "
-                "in combined JD analysis."
+                "Combined JD analysis did not contain valid requirements."
             )
-
-        # -----------------------------------------------------
-        # Extract and validate eligibility.
-        # -----------------------------------------------------
 
         eligibility_data = {
             key: value
@@ -378,37 +306,30 @@ class ConditionalAssessmentAgent(BaseAgent):
             if key != "requirements"
         }
 
-        validated_eligibility = (
-            EligibilityAssessment.model_validate(
-                eligibility_data
-            )
+        validated_eligibility = EligibilityAssessment.model_validate(
+            eligibility_data
         )
 
         status = validated_eligibility.status
 
-        # Use persistent state keys for results that the
-        # notifier needs to retrieve after the invocation.
-        ctx.session.state["job_requirements"] = requirements
-
-        ctx.session.state["eligibility_assessment"] = (
+        # Store the extracted requirements and normalized eligibility result.
+        state["job_requirements"] = requirements
+        state["eligibility_assessment"] = (
             validated_eligibility.model_dump()
         )
 
-        # -----------------------------------------------------
-        # Ineligible candidates do not need resume matching.
-        # -----------------------------------------------------
+        logger.info(
+            "Eligibility assessment completed with status: %s",
+            status,
+        )
 
+        # Do not spend another model call on an ineligible candidate.
         if status == "ineligible":
             return
 
-        # -----------------------------------------------------
-        # Stage 3: Conditional resume-JD matching.
-        # -----------------------------------------------------
-
-        matching = self.sub_agents[2]
-
+        # Stage 2: Perform resume-JD matching for eligible/uncertain candidates.
         async with aclosing(
-            matching.run_async(ctx)
+            self.sub_agents[2].run_async(ctx)
         ) as agen:
             async for event in agen:
                 yield event
@@ -417,17 +338,12 @@ class ConditionalAssessmentAgent(BaseAgent):
                     return
 
 
-# ---------------------------------------------------------------------------
-# Root assessment pipeline
-# ---------------------------------------------------------------------------
-
 job_assessment_pipeline = ConditionalAssessmentAgent(
     name="job_assessment_pipeline",
     description=(
-        "Loads candidate and job information, combines "
-        "JD requirement extraction with eligibility "
-        "assessment, and performs resume matching only "
-        "when the candidate is eligible or uncertain."
+        "Loads candidate and job information, extracts JD requirements, "
+        "assesses eligibility, and performs resume matching only when "
+        "the candidate is eligible or uncertain."
     ),
     sub_agents=[
         intake_agent,

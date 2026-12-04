@@ -1,3 +1,4 @@
+
 """Job notifier integrated with the Google ADK resume-JD pipeline."""
 
 import asyncio
@@ -106,7 +107,8 @@ PROFILE_PATH = Path(
     )
 )
 
-APP_NAME = "job_notifier_assessment"
+# Align with the app name inferred from the ADK project directory.
+APP_NAME = "agents"
 USER_ID = "job_notifier"
 
 
@@ -281,11 +283,7 @@ def get_retry_delay(
     exc: Exception,
     attempt: int,
 ) -> int:
-    """
-    Extract Groq's suggested retry delay when available.
-
-    Otherwise use exponential backoff.
-    """
+    """Extract Groq's suggested retry delay when available."""
 
     message = str(exc)
 
@@ -553,9 +551,25 @@ async def run_assessment_once(
 
     state = completed.state
 
+    # Preferred output: normalized eligibility stored by the
+    # ConditionalAssessmentAgent.
     eligibility = as_dict(
         state.get("eligibility_assessment")
     )
+
+    # Fallback: JDEligibilityAnalysis inherits EligibilityAssessment,
+    # so its combined output also contains the eligibility fields.
+    if not eligibility:
+        combined = as_dict(
+            state.get("jd_eligibility_analysis")
+        )
+
+        if combined:
+            eligibility = {
+                key: value
+                for key, value in combined.items()
+                if key != "requirements"
+            }
 
     matching = as_dict(
         state.get("match_assessment")
@@ -568,6 +582,21 @@ async def run_assessment_once(
         "uncertain",
         "ineligible",
     }:
+        logging.error(
+            "ADK assessment state keys: %s",
+            sorted(state.keys()),
+        )
+
+        logging.error(
+            "Eligibility result type: %s",
+            type(state.get("eligibility_assessment")).__name__,
+        )
+
+        logging.error(
+            "Combined JD result type: %s",
+            type(state.get("jd_eligibility_analysis")).__name__,
+        )
+
         raise ValueError(
             "ADK returned invalid eligibility status: "
             f"{status!r}"
