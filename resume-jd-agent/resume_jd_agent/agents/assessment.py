@@ -167,6 +167,9 @@ eligibility_agent = LlmAgent(
         max_output_tokens=1200,
         temperature=0.1,
     ),
+    generate_content_config=genai_types.GenerateContentConfig(
+        max_output_tokens=4096,
+    ),
 )
 
 
@@ -204,6 +207,9 @@ matching_agent = LlmAgent(
     generate_content_config=genai_types.GenerateContentConfig(
         max_output_tokens=900,
         temperature=0.1,
+    ),
+    generate_content_config=genai_types.GenerateContentConfig(
+        max_output_tokens=4096,
     ),
 )
 
