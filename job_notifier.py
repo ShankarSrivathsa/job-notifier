@@ -504,7 +504,6 @@ async def run_assessment_once(
     session = await runner.session_service.create_session(
         app_name=APP_NAME,
         user_id=USER_ID,
-        state=initial_state,
     )
 
     prompt = (
@@ -533,6 +532,7 @@ async def run_assessment_once(
         user_id=USER_ID,
         session_id=session.id,
         new_message=message,
+        state_delta=initial_state,
     ):
         # Do not log full event contents. They may contain
         # candidate information or model-generated reasoning.
